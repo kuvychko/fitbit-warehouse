@@ -76,5 +76,9 @@ Strava's limits (per application) are comfortably above what one athlete's
 activity list needs at a 6 h cadence: a cycle is one list call plus one stream
 call per *new* activity. HTTP 429 is treated as expected — the cycle ends
 cleanly (`CycleAbort`) and the next cycle's catch-up window covers the gap; no
-busy-retry, no crash-loop. A Healthchecks ping fires only after a fully
-successful cycle (`STRAVA_HEALTHCHECKS_PING_URL`).
+busy-retry, no crash-loop. Transient server/network errors (500/502/503/504,
+DNS, timeouts) are different: each request is retried with 5/20/60 s backoff,
+and a cycle that still fails is retried after `STRAVA_RETRY_INTERVAL` (15 min).
+Healthchecks (`STRAVA_HEALTHCHECKS_PING_URL`) gets a success ping after every
+successful cycle and a `/fail` ping only after `STRAVA_FAIL_AFTER` (2)
+consecutive failed cycles.

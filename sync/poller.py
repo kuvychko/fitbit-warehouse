@@ -27,7 +27,6 @@ import json
 import os
 import sys
 import time
-import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backfill import db
 from sync.authorize import api_get, api_post, load_dotenv, refresh_access_token, token_path
+from sync.retry import with_retries
 
 SOURCE = "api"
 WEARABLES = "users/me/dataSourceFamilies/google-wearables"
@@ -68,42 +68,7 @@ class CycleAbort(Exception):
     """Rate limit / auth trouble: end this cycle, next one catches up."""
 
 
-# --- transient-error retries ------------------------------------------------------
-
-# Google Health API returns sporadic 500/503 "UNAVAILABLE" that succeed on a
-# re-ask seconds later; 429 is deliberately NOT here (back off to next cycle).
-RETRYABLE_STATUS = {500, 502, 503, 504}
-RETRY_DELAYS = (5, 20, 60)  # seconds slept before attempts 2, 3, 4
-
-
-def with_retries(fn, *args, delays=RETRY_DELAYS, sleep=time.sleep):
-    """Call fn(*args), retrying retryable HTTP statuses and network errors
-    (OSError: DNS, reset, timeout). fn returns (status, body) or a plain
-    value; an HTTPError it raises (e.g. the token endpoint) is retried only
-    for retryable statuses. After the last attempt the final result is
-    returned / the error re-raised."""
-    for attempt in range(len(delays) + 1):
-        last = attempt == len(delays)
-        try:
-            result = fn(*args)
-        except urllib.error.HTTPError as e:
-            if e.code not in RETRYABLE_STATUS or last:
-                raise
-            why = f"HTTP {e.code}"
-        except OSError as e:
-            if last:
-                raise
-            why = f"{type(e).__name__}: {e}"
-        else:
-            status = result[0] if isinstance(result, tuple) else 200
-            if status not in RETRYABLE_STATUS or last:
-                return result
-            why = f"HTTP {status}"
-        delay = delays[attempt]
-        print(f"  transient {why}; retry {attempt + 1}/{len(delays)} in {delay}s",
-              file=sys.stderr)
-        sleep(delay)
-
+# --- transient-error retries (shared helper: sync/retry.py) -----------------------
 
 def _get(access, path, params):
     return with_retries(api_get, access, path, params)

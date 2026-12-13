@@ -15,8 +15,12 @@ activity_track — a load-bearing guard (design Decision 10): it stops a normal
 sync from re-deriving a backfilled run's track. Each point's absolute time is
 start_date + offset, the same rule backfill uses, so keys match either way.
 
-Rate limits (429) end the cycle gracefully; the next cycle covers the gap. A
-Healthchecks ping fires only after a fully successful cycle.
+Transient errors (500/502/503/504, network) are retried per request with
+backoff (5 s, 20 s, 60 s; sync/retry.py). Rate limits (429) and anything
+still failing end the cycle; the next cycle covers the gap. After a failed
+cycle the next one runs after STRAVA_RETRY_INTERVAL (default 900 s), and
+Healthchecks gets a /fail ping only after STRAVA_FAIL_AFTER (default 2)
+consecutive failed cycles. A success ping fires after every successful cycle.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backfill import db
+from sync.retry import with_retries
 from sync.strava_authorize import api_get, load_dotenv, refresh_access_token, token_path
 
 SOURCE = "strava-api"
@@ -113,8 +118,8 @@ def pull_activities(access, after: int, allow: set[str]):
     coarse type allowlist (the list endpoint has no server-side type filter)."""
     page = 1
     while True:
-        status, body = api_get(access, "/athlete/activities",
-                               {"after": after, "page": page, "per_page": 200})
+        status, body = with_retries(api_get, access, "/athlete/activities",
+                                    {"after": after, "page": page, "per_page": 200})
         _check(status, "athlete/activities", body)
         batch = json.loads(body)
         if not batch:
@@ -140,8 +145,10 @@ def run_cycle(conn) -> None:
     overlap_h = int(os.environ.get("STRAVA_OVERLAP_HOURS", "24"))
     allow = {t.strip() for t in os.environ.get("STRAVA_ACTIVITY_TYPES", "Run,Hike").split(",")
              if t.strip()}
-    access = refresh_access_token(
-        os.environ["STRAVA_CLIENT_ID"], os.environ["STRAVA_CLIENT_SECRET"], token_path())
+    # Retrying a rotating-token refresh is safe: if a lost response had already
+    # rotated it, the retry gets a non-retryable 400 -- same outcome as no retry.
+    access = with_retries(refresh_access_token, os.environ["STRAVA_CLIENT_ID"],
+                          os.environ["STRAVA_CLIENT_SECRET"], token_path())
 
     after = cursor_after(conn, overlap_h)
     loader = db.Loader(conn)
@@ -158,8 +165,8 @@ def run_cycle(conn) -> None:
         aid = int(a["id"])
         if has_track(conn, aid):
             continue
-        status, body = api_get(access, f"/activities/{aid}/streams",
-                               {"keys": "time,latlng,altitude", "key_by_type": "true"})
+        status, body = with_retries(api_get, access, f"/activities/{aid}/streams",
+                                    {"keys": "time,latlng,altitude", "key_by_type": "true"})
         if status == 404:
             continue  # manual/indoor activity with no GPS stream
         _check(status, f"streams/{aid}", body)
@@ -181,6 +188,8 @@ def main() -> int:
     ap.add_argument("--once", action="store_true", help="single cycle, then exit")
     args = ap.parse_args()
     interval = int(os.environ.get("STRAVA_POLL_INTERVAL", "21600"))
+    retry_interval = int(os.environ.get("STRAVA_RETRY_INTERVAL", "900"))
+    fail_after = max(1, int(os.environ.get("STRAVA_FAIL_AFTER", "2")))
 
     missing = [v for v in ("HEALTH_RW_PW", "STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET")
                if not os.environ.get(v)]
@@ -193,6 +202,7 @@ def main() -> int:
               file=sys.stderr)
         return 2
 
+    failures = 0  # consecutive failed cycles
     while True:
         started = datetime.now(timezone.utc)
         print(f"=== strava cycle start {started:%Y-%m-%d %H:%M:%S}Z")
@@ -205,17 +215,23 @@ def main() -> int:
             ping_healthchecks(True)
             print("=== cycle OK")
             status = 0
+            failures = 0
         except CycleAbort as e:
             print(f"=== cycle aborted: {e} (next cycle catches up)", file=sys.stderr)
-            ping_healthchecks(False)
             status = 1
         except Exception as e:
             print(f"=== cycle FAILED: {type(e).__name__}: {e}", file=sys.stderr)
-            ping_healthchecks(False)
             status = 1
+        if status:
+            failures += 1
+            if args.once or failures >= fail_after:
+                ping_healthchecks(False)
+            else:
+                print(f"=== failure {failures}/{fail_after}: retrying in {retry_interval}s "
+                      f"before alerting", file=sys.stderr)
         if args.once:
             return status
-        time.sleep(interval)
+        time.sleep(interval if status == 0 else retry_interval)
 
 
 if __name__ == "__main__":
