@@ -11,8 +11,13 @@ max(latest stored point - OVERLAP_HOURS, now - CATCHUP_CAP_DAYS) — the
 warehouse itself is the cursor, so missed cycles self-heal and revised
 values within the overlap get re-read (COALESCE upserts absorb them).
 
-Rate limits (429) end the cycle gracefully; the next cycle's window covers
-the gap. A Healthchecks ping fires only after a fully successful cycle.
+Transient Google-side errors (500/502/503/504) and network errors are
+retried per request with backoff (5 s, 20 s, 60 s). Rate limits (429) and
+anything still failing end the cycle; the next cycle's window covers the gap.
+After a failed cycle the next one runs after RETRY_INTERVAL (default 900 s)
+instead of POLL_INTERVAL, and Healthchecks gets a /fail ping only after
+FAIL_AFTER (default 2) consecutive failed cycles, so a single blip that
+self-heals never pages. A success ping fires after every successful cycle.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -62,6 +68,58 @@ class CycleAbort(Exception):
     """Rate limit / auth trouble: end this cycle, next one catches up."""
 
 
+# --- transient-error retries ------------------------------------------------------
+
+# Google Health API returns sporadic 500/503 "UNAVAILABLE" that succeed on a
+# re-ask seconds later; 429 is deliberately NOT here (back off to next cycle).
+RETRYABLE_STATUS = {500, 502, 503, 504}
+RETRY_DELAYS = (5, 20, 60)  # seconds slept before attempts 2, 3, 4
+
+
+def with_retries(fn, *args, delays=RETRY_DELAYS, sleep=time.sleep):
+    """Call fn(*args), retrying retryable HTTP statuses and network errors
+    (OSError: DNS, reset, timeout). fn returns (status, body) or a plain
+    value; an HTTPError it raises (e.g. the token endpoint) is retried only
+    for retryable statuses. After the last attempt the final result is
+    returned / the error re-raised."""
+    for attempt in range(len(delays) + 1):
+        last = attempt == len(delays)
+        try:
+            result = fn(*args)
+        except urllib.error.HTTPError as e:
+            if e.code not in RETRYABLE_STATUS or last:
+                raise
+            why = f"HTTP {e.code}"
+        except OSError as e:
+            if last:
+                raise
+            why = f"{type(e).__name__}: {e}"
+        else:
+            status = result[0] if isinstance(result, tuple) else 200
+            if status not in RETRYABLE_STATUS or last:
+                return result
+            why = f"HTTP {status}"
+        delay = delays[attempt]
+        print(f"  transient {why}; retry {attempt + 1}/{len(delays)} in {delay}s",
+              file=sys.stderr)
+        sleep(delay)
+
+
+def _get(access, path, params):
+    return with_retries(api_get, access, path, params)
+
+
+def _post(access, path, body):
+    return with_retries(api_post, access, path, body)
+
+
+def _refresh_access_token() -> str:
+    return with_retries(
+        refresh_access_token,
+        os.environ["GOOGLE_CLIENT_ID"], os.environ["GOOGLE_CLIENT_SECRET"],
+        json.loads(token_path().read_text())["refresh_token"])
+
+
 # --- pull strategies ------------------------------------------------------------
 
 def pull_list(access, data_type, member, window, mapper):
@@ -71,7 +129,7 @@ def pull_list(access, data_type, member, window, mapper):
            f'AND {member} < "{hi.strftime("%Y-%m-%dT%H:%M:%SZ")}"')
     params = {"filter": flt, "pageSize": 10000}
     while True:
-        status, body = api_get(access, f"/users/me/dataTypes/{data_type}/dataPoints", params)
+        status, body = _get(access, f"/users/me/dataTypes/{data_type}/dataPoints", params)
         _check(status, data_type, body)
         doc = json.loads(body)
         for point in doc.get("dataPoints", []):
@@ -87,7 +145,7 @@ def pull_daily_list(access, data_type, member, days, mapper):
     flt = f'{member} >= "{days[0].isoformat()}"'
     params = {"filter": flt, "pageSize": 10000}
     while True:
-        status, body = api_get(access, f"/users/me/dataTypes/{data_type}/dataPoints", params)
+        status, body = _get(access, f"/users/me/dataTypes/{data_type}/dataPoints", params)
         _check(status, data_type, body)
         doc = json.loads(body)
         for point in doc.get("dataPoints", []):
@@ -109,7 +167,7 @@ def pull_rollup(access, data_type, window, mapper, chunk_days=5):
                 "windowSize": "60s", "dataSourceFamily": WEARABLES,
                 "pageSize": 10000}
         while True:
-            status, resp = api_post(access, f"/users/me/dataTypes/{data_type}/dataPoints:rollUp", body)
+            status, resp = _post(access, f"/users/me/dataTypes/{data_type}/dataPoints:rollUp", body)
             _check(status, data_type, resp)
             doc = json.loads(resp)
             for point in doc.get("rollupDataPoints", []):
@@ -134,7 +192,7 @@ def pull_daily_rollup(access, data_type, day_range, mapper, chunk_days=90):
         # covers our chunks and nextPageToken handles the rest.
         body = {"range": {"start": {"date": civil_d(lo)}, "end": {"date": civil_d(mid)}}}
         while True:
-            status, resp = api_post(
+            status, resp = _post(
                 access, f"/users/me/dataTypes/{data_type}/dataPoints:dailyRollUp", body)
             _check(status, data_type, resp)
             doc = json.loads(resp)
@@ -315,9 +373,7 @@ def ping_healthchecks(ok: bool):
 def run_cycle(conn) -> None:
     overlap_h = int(os.environ.get("OVERLAP_HOURS", "24"))
     cap_days = int(os.environ.get("CATCHUP_CAP_DAYS", "30"))
-    access = refresh_access_token(
-        os.environ["GOOGLE_CLIENT_ID"], os.environ["GOOGLE_CLIENT_SECRET"],
-        json.loads(token_path().read_text())["refresh_token"])
+    access = _refresh_access_token()
     loader = db.Loader(conn)
     for data_type, table, kind, args in PULLERS:
         window = window_for(conn, table, overlap_h, cap_days)
@@ -370,6 +426,8 @@ def main() -> int:
                          "filling steps_daily, then exit")
     args = ap.parse_args()
     interval = int(os.environ.get("POLL_INTERVAL", "7200"))
+    retry_interval = int(os.environ.get("RETRY_INTERVAL", "900"))
+    fail_after = max(1, int(os.environ.get("FAIL_AFTER", "2")))
 
     missing = [v for v in ("HEALTH_RW_PW", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET")
                if not os.environ.get(v)]
@@ -383,9 +441,7 @@ def main() -> int:
         return 2
 
     if args.bootstrap_steps_daily:
-        access = refresh_access_token(
-            os.environ["GOOGLE_CLIENT_ID"], os.environ["GOOGLE_CLIENT_SECRET"],
-            json.loads(token_path().read_text())["refresh_token"])
+        access = _refresh_access_token()
         conn = db.connect()
         try:
             bootstrap_steps_daily(conn, access)
@@ -393,6 +449,7 @@ def main() -> int:
             conn.close()
         return 0
 
+    failures = 0  # consecutive failed cycles
     while True:
         started = datetime.now(timezone.utc)
         print(f"=== cycle start {started:%Y-%m-%d %H:%M:%S}Z")
@@ -405,17 +462,23 @@ def main() -> int:
             ping_healthchecks(True)
             print("=== cycle OK")
             status = 0
+            failures = 0
         except CycleAbort as e:
             print(f"=== cycle aborted: {e} (next cycle catches up)", file=sys.stderr)
-            ping_healthchecks(False)
             status = 1
         except Exception as e:
             print(f"=== cycle FAILED: {type(e).__name__}: {e}", file=sys.stderr)
-            ping_healthchecks(False)
             status = 1
+        if status:
+            failures += 1
+            if args.once or failures >= fail_after:
+                ping_healthchecks(False)
+            else:
+                print(f"=== failure {failures}/{fail_after}: retrying in {retry_interval}s "
+                      f"before alerting", file=sys.stderr)
         if args.once:
             return status
-        time.sleep(interval)
+        time.sleep(interval if status == 0 else retry_interval)
 
 
 if __name__ == "__main__":
